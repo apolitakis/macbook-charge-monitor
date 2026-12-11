@@ -394,6 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastStatusUpdate = Date.distantPast
     private var menuOpenedAt: Date?
     private var rebuildCount = 0
+    private var reopenAttempts = 0
 
     /// Which way power is moving through the battery; it colors the menu bar text.
     private enum BatteryFlow {
@@ -502,6 +503,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             """)
         menuIsOpen = false
         refresh()  // catch the menu bar text up after it was frozen while the menu was open
+
+        // macOS closes a menu when another app takes the foreground, and Steam's helper process
+        // does exactly that whenever focus leaves Steam, a few dozen milliseconds after a click
+        // opens this menu. So if the menu closed within half a second and not because of a click
+        // or key press, open it again, a few times at most per click.
+        let userEvents: [NSEvent.EventType] = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                                               .otherMouseDown, .otherMouseUp, .keyDown]
+        let closedByUser = NSApp.currentEvent.map { userEvents.contains($0.type) } ?? false
+        if openFor >= 0, openFor < 500, !closedByUser, reopenAttempts < 5 {
+            reopenAttempts += 1
+            log.notice("reopening after another app took the foreground (attempt \(self.reopenAttempts, privacy: .public))")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                MainActor.assumeIsolated { self.statusItem.button?.performClick(nil) }
+            }
+        } else {
+            reopenAttempts = 0
+        }
     }
 
     private func refresh(rereadBattery: Bool = false) {
