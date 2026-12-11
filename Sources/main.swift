@@ -22,7 +22,7 @@ struct Reading {
     var adapterWatts: Double?
     var adapterVolts: Double?
     var adapterAmps: Double?
-    var offers: [(volts: Double, amps: Double)] = []
+    var offers: [(volts: Double, amps: Double, active: Bool)] = []
 
     // What is actually flowing in from the charger right now.
     var inWatts = 0.0
@@ -244,9 +244,12 @@ func readBatteryInfo() -> Reading? {
         r.adapterVolts = milli(adapter, "AdapterVoltage")
         r.adapterAmps = milli(adapter, "Current")
         if let menu = adapter["UsbHvcMenu"] as? [[String: Any]] {
-            r.offers = menu.compactMap { offer in
-                guard let v = milli(offer, "MaxVoltage"), let a = milli(offer, "MaxCurrent") else { return nil }
-                return (v, a)
+            let inUse = int(adapter, "UsbHvcHvcIndex")
+            r.offers = menu.enumerated().compactMap { position, offer in
+                // Unused slots read 65535 (0xFFFF) for both values.
+                guard let v = int(offer, "MaxVoltage"), let a = int(offer, "MaxCurrent"),
+                      v > 0, a > 0, v < 0xFFFF, a < 0xFFFF else { return nil }
+                return (Double(v) / 1000, Double(a) / 1000, (int(offer, "Index") ?? position) == inUse)
             }
         }
     }
@@ -280,6 +283,8 @@ struct Row {
     var label: String
     var value: String
     var graph: GraphKind?  // hovering the row pops out this graph
+    var details: [Row] = []  // or this list
+    var checked = false
 }
 
 struct Section {
@@ -294,7 +299,14 @@ func sections(_ r: Reading, peak: Double?, thermals: Thermals?) -> [Section] {
         if let v = r.adapterVolts, let a = r.adapterAmps { rated += "  (\(num(v)) V × \(num(a)) A)" }
         charger.append(Row(label: r.adapterName ?? "Charger", value: rated))
         if !r.offers.isEmpty {
-            charger.append(Row(label: "Offers", value: r.offers.map { "\(num($0.volts))V/\(num($0.amps))A" }.joined(separator: "  ")))
+            // Summarize here; hovering lists every voltage the charger offers, with the one in use checked.
+            let volts = r.offers.map(\.volts)
+            let most = r.offers.map { $0.volts * $0.amps }.max() ?? 0
+            let range = volts.min() == volts.max() ? "\(num(volts[0])) V" : "\(num(volts.min()!))–\(num(volts.max()!)) V"
+            let details = r.offers.map { o in
+                Row(label: "\(num(o.volts)) V × \(num(o.amps)) A", value: "\(num((o.volts * o.amps).rounded())) W", checked: o.active)
+            }
+            charger.append(Row(label: "Offers", value: "\(range), up to \(num(most.rounded())) W", details: details))
         }
         charger.append(Row(label: "Pulling now", value: watts(r.inWatts), graph: .power))
         charger.append(Row(label: "", value: String(format: "%.2f V × %.2f A", r.inVolts, r.inAmps)))
@@ -353,10 +365,9 @@ func sections(_ r: Reading, peak: Double?, thermals: Thermals?) -> [Section] {
 
 func plainText(_ secs: [Section]) -> String {
     secs.map { s in
-        ([s.title] + s.rows.map { row in
-            if row.label.isEmpty { return "  \(row.value)" }
-            if row.value.isEmpty { return "  \(row.label)" }
-            return "  \(row.label): \(row.value)"
+        ([s.title] + s.rows.flatMap { row in
+            let line = row.label.isEmpty ? "  \(row.value)" : row.value.isEmpty ? "  \(row.label)" : "  \(row.label): \(row.value)"
+            return [line] + row.details.map { "    \($0.label): \($0.value)\($0.checked ? " (in use)" : "")" }
         }).joined(separator: "\n")
     }.joined(separator: "\n")
 }
@@ -603,7 +614,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Rewrites the info rows in place so the menu (and any open graph) can stay open while
     /// values change; the items are only rebuilt when the set of rows changes.
     private func updateInfoItems() {
-        let labels = latest.flatMap { [$0.title] + $0.rows.map(\.label) }
+        // A row's pop-out list is part of the key, so the menu is rebuilt if that list changes.
+        let labels = latest.flatMap { [$0.title] + $0.rows.map { row in
+            ([row.label] + row.details.map { "\($0.label)\t\($0.value)\t\($0.checked)" }).joined(separator: "\n")
+        } }
         if labels == infoLabels {
             let rows = latest.flatMap { [nil] + $0.rows.map(Optional.some) }
             for (item, row) in zip(infoItems, rows) {
@@ -629,6 +643,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             graphItem.view = graph
             item.submenu = NSMenu()
             item.submenu?.addItem(graphItem)
+        } else if !row.details.isEmpty {
+            item.submenu = NSMenu()
+            for detail in row.details {
+                let detailItem = NSMenuItem(title: detail.label, action: nil, keyEquivalent: "")
+                detailItem.attributedTitle = attributedTitle(detail, valueColumn: 150)
+                detailItem.isEnabled = true
+                detailItem.state = detail.checked ? .on : .off
+                item.submenu?.addItem(detailItem)
+            }
         }
         return item
     }
@@ -644,9 +667,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func attributedTitle(_ row: Row) -> NSAttributedString {
+    private func attributedTitle(_ row: Row, valueColumn: CGFloat = 300) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
-        style.tabStops = [NSTextTab(textAlignment: .right, location: 300)]
+        style.tabStops = [NSTextTab(textAlignment: .right, location: valueColumn)]
         let font = NSFont.menuFont(ofSize: 0)
         let text = NSMutableAttributedString(string: row.label + "\t", attributes: [
             .font: font, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style,
